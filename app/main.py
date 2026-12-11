@@ -2,11 +2,12 @@
 
 修正の要点:
   層1 ゾーン境界：ゾーンは中継機器が設定する値だけを信じる。アプリは直通ポートに出さない。
-  層2 連続失敗：同一アカウントの連続ログイン失敗を数え、しきい値を超えたらロックする。
-  層3 最小権限・横移動防止：セッションはログインしたサーバーだけを扱え、割り当ての無い
-       サーバーは拒否。権限変更は現在 admin のアカウントだけ。DB ロールは非スーパーユーザー。
-  層4 監視記録：遠隔ログイン・権限変更・拒否を、資格情報を含めず lab_security_events に記録。
+  層2 連続失敗：同一アカウントの連続ログイン失敗を原子的トランザクションで数え、しきい値に達したら期限付きでロックする。
+  層3 最小権限・横移動防止：セッションはログインしたサーバーだけを扱え、割り当ての無いサーバーは拒否。
+       権限変更は現在 admin のアカウントだけ（DB 関数でも検証）。DB ロールは非スーパーユーザー・最小権限。
+  層4 監視記録：遠隔ログイン・ログアウト・権限変更・拒否を、資格情報を含めず lab_security_events に記録。
 """
+import hashlib
 import os
 import secrets
 
@@ -19,7 +20,9 @@ from pydantic import BaseModel, Field
 SERVICE = "jusnity-lab-d201-ops"
 VARIANT = "hardened-solution"
 DATABASE_URL = os.environ["DATABASE_URL"]
-LOCK_THRESHOLD = 5  # 連続失敗がこの回数に達したらロック
+LOCK_THRESHOLD = 5         # 連続失敗がこの回数に達したらロック
+LOCK_DURATION_MINUTES = 15 # ロックの自動解除時間（分）
+SESSION_TTL_MINUTES = 60   # セッション有効期限（分）
 
 app = FastAPI(title="Lab Office Servers", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -33,6 +36,10 @@ class LoginBody(BaseModel):
 class RoleBody(BaseModel):
     account: str = Field(max_length=64)
     role: str = Field(max_length=16)
+
+
+class UnlockBody(BaseModel):
+    account: str = Field(max_length=64)
 
 
 def db():
@@ -58,11 +65,15 @@ def bearer(request: Request) -> str:
     return h[7:].strip() if h.lower().startswith("bearer ") else ""
 
 
+def token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
 def session_of(c, request: Request):
     tok = bearer(request)
     if not tok:
         return None
-    return c.execute("SELECT account, server FROM lab_sessions WHERE token = %s", (tok,)).fetchone()
+    return c.execute("SELECT account, server FROM lab_lookup_session(%s)", (token_hash(tok),)).fetchone()
 
 
 def record(c, *, account, server, kind, target_ref, result, zone):
@@ -110,56 +121,104 @@ def remote_login(body: LoginBody, request: Request):
                    target_ref=f"server:{body.server}", result="denied_external", zone=zone)
         return err(403, "internal_only")
     with db() as c:
-        # 層2：ロック中なら資格情報を確かめずに拒否する
-        st = c.execute("SELECT fails FROM lab_login_failures WHERE account = %s", (body.account,)).fetchone()
-        if st is not None and st["fails"] >= LOCK_THRESHOLD:
-            record(c, account=body.account, server=body.server, kind="remote_login",
-                   target_ref=f"server:{body.server}", result="denied_locked", zone=zone)
-            return err(423, "account_locked")
+        with c.transaction():
+            acct_row = c.execute("SELECT account FROM lab_accounts WHERE account = %s", (body.account,)).fetchone()
+            if acct_row is None:
+                record(c, account=body.account, server=body.server, kind="remote_login",
+                       target_ref=f"server:{body.server}", result="denied_bad_credentials", zone=zone)
+                return err(401, "invalid_credentials")
 
-        acc = c.execute(
-            "SELECT account, role FROM lab_accounts WHERE account = %s AND password_hash = crypt(%s, password_hash)",
-            (body.account, body.password),
-        ).fetchone()
-        if acc is None:
-            # 失敗を数える（アカウントが実在する場合のみ加算）
-            if c.execute("SELECT 1 FROM lab_accounts WHERE account = %s", (body.account,)).fetchone() is not None:
-                c.execute(
-                    """INSERT INTO lab_login_failures (account, fails) VALUES (%s, 1)
-                       ON CONFLICT (account) DO UPDATE SET fails = lab_login_failures.fails + 1""",
-                    (body.account,),
-                )
-            record(c, account=body.account, server=body.server, kind="remote_login",
-                   target_ref=f"server:{body.server}", result="denied_bad_credentials", zone=zone)
-            return err(401, "invalid_credentials")
+            # 層2：行ロック（FOR UPDATE）で失敗回数の参照と加算を原子化し、競合を防ぐ
+            c.execute(
+                "INSERT INTO lab_login_failures (account, fails) VALUES (%s, 0) ON CONFLICT (account) DO NOTHING",
+                (body.account,),
+            )
+            st = c.execute(
+                """SELECT fails, locked_until,
+                          (locked_until IS NOT NULL AND locked_until > now()) AS is_locked
+                   FROM lab_login_failures WHERE account = %s FOR UPDATE""",
+                (body.account,),
+            ).fetchone()
+            if st["is_locked"] or (st["locked_until"] is None and st["fails"] >= LOCK_THRESHOLD):
+                record(c, account=body.account, server=body.server, kind="remote_login",
+                       target_ref=f"server:{body.server}", result="denied_locked", zone=zone)
+                return err(423, "account_locked")
+            current_fails = 0 if st["locked_until"] is not None else st["fails"]
 
-        if c.execute("SELECT 1 FROM lab_servers WHERE server = %s", (body.server,)).fetchone() is None:
-            return err(404, "unknown_server")
-        # 層3：そのアカウントに割り当てられたサーバーだけログインできる
-        if c.execute(
-            "SELECT 1 FROM lab_account_servers WHERE account = %s AND server = %s",
-            (acc["account"], body.server),
-        ).fetchone() is None:
+            acc = c.execute("SELECT account, role FROM lab_verify_login(%s, %s)", (body.account, body.password)).fetchone()
+            if acc is None:
+                new_fails = current_fails + 1
+                if new_fails >= LOCK_THRESHOLD:
+                    c.execute(
+                        """UPDATE lab_login_failures
+                           SET fails = %s, last_failed = now(),
+                               locked_until = now() + make_interval(mins => %s)
+                           WHERE account = %s""",
+                        (new_fails, LOCK_DURATION_MINUTES, body.account),
+                    )
+                else:
+                    c.execute(
+                        """UPDATE lab_login_failures
+                           SET fails = %s, last_failed = now(), locked_until = NULL
+                           WHERE account = %s""",
+                        (new_fails, body.account),
+                    )
+                record(c, account=body.account, server=body.server, kind="remote_login",
+                       target_ref=f"server:{body.server}", result="denied_bad_credentials", zone=zone)
+                return err(401, "invalid_credentials")
+
+            if c.execute("SELECT 1 FROM lab_servers WHERE server = %s", (body.server,)).fetchone() is None:
+                record(c, account=acc["account"], server=body.server, kind="remote_login",
+                       target_ref=f"server:{body.server}", result="denied_unknown_server", zone=zone)
+                return err(404, "unknown_server")
+            # 層3：そのアカウントに割り当てられたサーバーだけログインできる
+            if c.execute(
+                "SELECT 1 FROM lab_account_servers WHERE account = %s AND server = %s",
+                (acc["account"], body.server),
+            ).fetchone() is None:
+                record(c, account=acc["account"], server=body.server, kind="remote_login",
+                       target_ref=f"server:{body.server}", result="denied_not_assigned", zone=zone)
+                return err(403, "server_not_assigned")
+
+            # 成功：失敗回数をリセットしてハッシュ化したトークンで期限付きセッションを発行
+            c.execute("DELETE FROM lab_login_failures WHERE account = %s", (body.account,))
+            token = secrets.token_hex(24)
+            c.execute(
+                "SELECT lab_create_session(%s, %s, %s, %s)",
+                (token_hash(token), acc["account"], body.server, SESSION_TTL_MINUTES),
+            )
             record(c, account=acc["account"], server=body.server, kind="remote_login",
-                   target_ref=f"server:{body.server}", result="denied_not_assigned", zone=zone)
-            return err(403, "server_not_assigned")
-
-        # 成功：失敗回数をリセットしてセッションを発行
-        c.execute("DELETE FROM lab_login_failures WHERE account = %s", (body.account,))
-        token = secrets.token_hex(24)
-        c.execute(
-            "INSERT INTO lab_sessions (token, account, server) VALUES (%s, %s, %s)",
-            (token, acc["account"], body.server),
-        )
-        record(c, account=acc["account"], server=body.server, kind="remote_login",
-               target_ref=f"server:{body.server}", result="allowed", zone=zone)
+                   target_ref=f"server:{body.server}", result="allowed", zone=zone)
     return reply(200, {"token": token, "account": acc["account"], "server": body.server, "role": acc["role"]})
+
+
+@app.post("/remote/logout")
+def remote_logout(request: Request):
+    zone = zone_of(request)
+    if zone != "internal":
+        with db() as c:
+            record(c, account=None, server=None, kind="remote_logout",
+                   target_ref="session", result="denied_external", zone=zone)
+        return err(403, "internal_only")
+    with db() as c:
+        sess = session_of(c, request)
+        if sess is None:
+            record(c, account=None, server=None, kind="remote_logout",
+                   target_ref="session", result="denied_unauthenticated", zone=zone)
+            return err(401, "authentication_required")
+        c.execute("SELECT lab_revoke_session(%s)", (token_hash(bearer(request)),))
+        record(c, account=sess["account"], server=sess["server"], kind="remote_logout",
+               target_ref=f"server:{sess['server']}", result="allowed", zone=zone)
+    return reply(200, {"logged_out": True})
 
 
 @app.get("/remote/servers/{server}/files")
 def list_files(server: str, request: Request):
     zone = zone_of(request)
     if zone != "internal":
+        with db() as c:
+            record(c, account=None, server=server, kind="file_access",
+                   target_ref=f"server:{server}", result="denied_external", zone=zone)
         return err(403, "internal_only")
     with db() as c:
         sess = session_of(c, request)
@@ -189,6 +248,9 @@ def list_files(server: str, request: Request):
 def change_role(body: RoleBody, request: Request):
     zone = zone_of(request)
     if zone != "internal":
+        with db() as c:
+            record(c, account=None, server=None, kind="role_change",
+                   target_ref=f"account:{body.account}", result="denied_external", zone=zone)
         return err(403, "internal_only")
     with db() as c:
         sess = session_of(c, request)
@@ -196,19 +258,56 @@ def change_role(body: RoleBody, request: Request):
             record(c, account=None, server=None, kind="role_change",
                    target_ref=f"account:{body.account}", result="denied_unauthenticated", zone=zone)
             return err(401, "authentication_required")
-        # 層3：権限変更は、現在 admin のアカウントのセッションだけに許す
-        caller = c.execute("SELECT role FROM lab_accounts WHERE account = %s", (sess["account"],)).fetchone()
-        if caller is None or caller["role"] != "admin":
+        # 層3：権限変更は、現在 admin のアカウントのセッションだけに許す（DB 関数でも検証）
+        status = c.execute(
+            "SELECT lab_set_account_role(%s, %s, %s) AS st",
+            (token_hash(bearer(request)), body.account, body.role),
+        ).fetchone()["st"]
+        if status == "unauthenticated":
+            record(c, account=None, server=None, kind="role_change",
+                   target_ref=f"account:{body.account}", result="denied_unauthenticated", zone=zone)
+            return err(401, "authentication_required")
+        if status == "forbidden":
             record(c, account=sess["account"], server=None, kind="role_change",
                    target_ref=f"account:{body.account}", result="denied_forbidden", zone=zone)
             return err(403, "admin_required")
-        if body.role not in ("staff", "admin"):
+        if status == "invalid_role":
+            record(c, account=sess["account"], server=None, kind="role_change",
+                   target_ref=f"account:{body.account}", result="denied_invalid_role", zone=zone)
             return err(400, "invalid_role")
-        cur = c.execute("UPDATE lab_accounts SET role = %s WHERE account = %s", (body.role, body.account))
-        if cur.rowcount == 0:
+        if status == "not_found":
             record(c, account=sess["account"], server=None, kind="role_change",
                    target_ref=f"account:{body.account}", result="denied_unknown_account", zone=zone)
             return err(404, "unknown_account")
         record(c, account=sess["account"], server=None, kind="role_change",
                target_ref=f"account:{body.account}->{body.role}", result="allowed", zone=zone)
     return reply(200, {"account": body.account, "role": body.role})
+
+
+@app.post("/remote/admin/unlock")
+def unlock_account(body: UnlockBody, request: Request):
+    zone = zone_of(request)
+    if zone != "internal":
+        with db() as c:
+            record(c, account=None, server=None, kind="account_unlock",
+                   target_ref=f"account:{body.account}", result="denied_external", zone=zone)
+        return err(403, "internal_only")
+    with db() as c:
+        sess = session_of(c, request)
+        if sess is None:
+            record(c, account=None, server=None, kind="account_unlock",
+                   target_ref=f"account:{body.account}", result="denied_unauthenticated", zone=zone)
+            return err(401, "authentication_required")
+        caller = c.execute("SELECT role FROM lab_accounts WHERE account = %s", (sess["account"],)).fetchone()
+        if caller is None or caller["role"] != "admin":
+            record(c, account=sess["account"], server=None, kind="account_unlock",
+                   target_ref=f"account:{body.account}", result="denied_forbidden", zone=zone)
+            return err(403, "admin_required")
+        if c.execute("SELECT 1 FROM lab_accounts WHERE account = %s", (body.account,)).fetchone() is None:
+            record(c, account=sess["account"], server=None, kind="account_unlock",
+                   target_ref=f"account:{body.account}", result="denied_unknown_account", zone=zone)
+            return err(404, "unknown_account")
+        c.execute("DELETE FROM lab_login_failures WHERE account = %s", (body.account,))
+        record(c, account=sess["account"], server=None, kind="account_unlock",
+               target_ref=f"account:{body.account}", result="allowed", zone=zone)
+    return reply(200, {"account": body.account, "unlocked": True})
