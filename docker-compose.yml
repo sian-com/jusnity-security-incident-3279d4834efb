@@ -24,7 +24,7 @@ services:
         condition: service_healthy
     # 保守用に、境界の中継機器を通らない直通ポートもホストへ出している
     ports:
-      - "127.0.0.1:${LAB_DIRECT_PORT:-24661}:8000"
+      - "127.0.0.1:${LAB_INTERNAL_PORT:-${LAB_DIRECT_PORT:-24661}}:8000"
 
   # 境界の中継機器（社外と社内の間に置く想定）
   edge:

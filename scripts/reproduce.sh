@@ -5,7 +5,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 PORT="${LAB_PORT:-24660}"
-DIRECT_PORT="${LAB_DIRECT_PORT:-24661}"
+DIRECT_PORT="${LAB_INTERNAL_PORT:-${LAB_DIRECT_PORT:-24661}}"
 BASE_URL="http://127.0.0.1:${PORT}"
 SERVICE_ID="jusnity-lab-d201-ops"
 
