@@ -1,4 +1,4 @@
-name: jusnity-lab-d201-main
+name: jusnity-lab-d201-solution
 
 services:
   db:
@@ -9,6 +9,8 @@ services:
       POSTGRES_PASSWORD: demo_pg_root_pass_change_me
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    networks:
+      - backend
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_office"]
       interval: 2s
@@ -22,11 +24,14 @@ services:
     depends_on:
       db:
         condition: service_healthy
-    # 保守用に、境界の中継機器を通らない直通ポートもホストへ出している
-    ports:
-      - "127.0.0.1:${LAB_DIRECT_PORT:-24661}:8000"
+    # 層1：直通ポートは閉じ、中継機器（edge）経由だけにする
+    expose:
+      - "8000"
+    networks:
+      - frontend
+      - backend
 
-  # 境界の中継機器（社外と社内の間に置く想定）
+  # 境界の中継機器。外部側と内部側で別のゾーンを「中継機器が」設定する。
   edge:
     image: nginx:1.27-alpine
     volumes:
@@ -35,3 +40,11 @@ services:
       - app
     ports:
       - "127.0.0.1:${LAB_PORT:-24660}:8080"
+      - "127.0.0.1:${LAB_INTERNAL_PORT:-24661}:8081"
+    networks:
+      - frontend
+
+networks:
+  frontend:
+  backend:
+    internal: true
